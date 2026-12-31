@@ -18,12 +18,12 @@ use crate::env::{
 };
 use crate::links::{self, cleanup_profile, inspect_shared_link, is_primary_dir};
 use crate::lock::{DirLockOptions, acquire_dir_lock};
-use crate::quota::{QuotaTarget, collect_quotas};
+use crate::quota::{self, QuotaTarget, collect_quotas};
 use crate::registry::{
     backup_dir_for, claude_json_path, fold_profile_name, keychain_service, load_registry, name_of, no_registry_error,
     profile_id, registry_problem, require_registry, update_registry, validate_profile_name,
 };
-use crate::secrets::{delete_secret, resolve_secret, store_secret};
+use crate::secrets::{delete_secret, read_stored_secret, resolve_secret, store_secret};
 use crate::tools::{self, ADD_PENDING_MARKER, SignInCheck, read_account_info, should_skip_share};
 use crate::types::{
     ALL_TOOLS, ApiEndpoint, DiscoveredAccount, DoctorIssue, DoctorResult, Profile, QuotaSnapshot, Registry, SecretSource, Tool,
@@ -539,7 +539,7 @@ fn with_add_lock<T>(tool: Tool, name: &str, f: impl FnOnce() -> Result<T>) -> Re
     let lock = acquire_dir_lock(&path, &ADD_LOCK)?;
     if lock.is_none() {
         bail!(
-            "Another `clm add` of '{}' (or of the same name in another case) is in progress. Wait for it to finish; if it was interrupted, try again in 30 seconds.",
+            "Another `clm add` or `clm rename` to '{}' (or of the same name in another case) is in progress. Wait for it to finish; if it was interrupted, try again in 30 seconds.",
             profile_id(tool, name)
         );
     }
@@ -1179,6 +1179,80 @@ pub fn login_profile(id: &str) -> Result<(Profile, LoginStatus, Option<String>)>
         }
     };
     Ok((profile, status, caveat))
+}
+
+/// Gives `old` the id `new` in the registry: same place in the list, same settings, and still
+/// active if it was.
+fn rename_in_registry(registry: &mut Registry, old: &str, new: &str) -> Result<()> {
+    let folded = fold_profile_name(new);
+    if let Some(clash) = registry.profiles.keys().find(|k| k.as_str() != old && fold_profile_name(k) == folded) {
+        bail!("Profile '{clash}' already exists (names are compared without case).");
+    }
+    let (index, _, profile) = registry.profiles.shift_remove_full(old).ok_or_else(|| anyhow!("Profile '{old}' not found."))?;
+    registry.profiles.shift_insert(index, new.to_string(), profile);
+    for active in registry.active_profiles.values_mut().filter(|a| *a == old) {
+        *active = new.to_string();
+    }
+    Ok(())
+}
+
+/// Renames a profile and everything clm files under its id: its backup directory, a stored API
+/// key, usage history and cached quota. The config directory keeps its path, since the tool's
+/// own sign-in is filed under it. Returns the new id.
+pub fn rename_profile(old: &str, new_name: &str) -> Result<String> {
+    validate_profile_name(new_name)?;
+    let registry = require_registry()?;
+    let profile = registry.profiles.get(old).cloned().ok_or_else(|| anyhow!("Profile '{old}' not found."))?;
+    let tool = profile.tool();
+    let new = profile_id(tool, new_name);
+    if new == old {
+        bail!("'{old}' already has that name.");
+    }
+    rename_in_registry(&mut registry.clone(), old, &new)?;
+    let old_backup = backup_dir_for(tool, name_of(old))?;
+    let new_backup = backup_dir_for(tool, new_name)?;
+
+    with_add_lock(tool, new_name, || {
+        // The key is copied first and the old one deleted last, so no failure loses it.
+        let stored_key = match profile.api.as_ref().and_then(|a| a.secret()) {
+            Some(SecretSource::Keychain) => read_stored_secret(old)?,
+            _ => None,
+        };
+        if let Some(key) = &stored_key {
+            store_secret(&new, key)?;
+        }
+        let mut backup_moved = false;
+        let saved = update_registry(|current| {
+            let mut current = current.ok_or_else(no_registry_error)?;
+            rename_in_registry(&mut current, old, &new)?;
+            if !profile.primary() && exists(&old_backup) {
+                // On a case-insensitive disk `work` and `Work` are one directory already.
+                if !links::same_directory(&old_backup, &new_backup) {
+                    clear_backup_dir(&new_backup, &new)?;
+                }
+                fs::rename(&old_backup, &new_backup)
+                    .map_err(|e| anyhow!("Could not move {} to {}: {e}", shown(&old_backup), shown(&new_backup)))?;
+                backup_moved = true;
+            }
+            Ok(Some(current))
+        });
+        if let Err(e) = saved {
+            if backup_moved {
+                let _ = fs::rename(&new_backup, &old_backup);
+            }
+            if stored_key.is_some() {
+                let _ = delete_secret(&new);
+            }
+            return Err(e);
+        }
+        if stored_key.is_some() {
+            let _ = delete_secret(old);
+        }
+        usage::rename_profile(old, &new);
+        quota::rename_profile(old, &new);
+        Ok(())
+    })?;
+    Ok(new)
 }
 
 /// Removes a profile: its links come out, what was set aside goes back, a stored key is
@@ -1888,5 +1962,27 @@ mod naming_tests {
         assert!(!same_account(&p, &account("umesok@gmail.com", "/h/.claude-x", false)));
         p.email.clear();
         assert!(same_account(&p, &account("umesok@gmail.com", "/h/.claude-x", false)));
+    }
+
+    #[test]
+    fn rename_keeps_place_settings_and_active() {
+        let mut r = Registry::empty();
+        for name in ["a", "b", "c"] {
+            let mut p = Profile::new(Tool::Claude, &format!("/h/.claude-{name}"), "same@example.com");
+            p.env = Some(json!({"ANTHROPIC_MODEL": name}));
+            r.profiles.insert(format!("claude:{name}"), p);
+        }
+        r.active_profiles.insert("claude".into(), "claude:b".into());
+
+        rename_in_registry(&mut r, "claude:b", "claude:work").unwrap();
+        assert_eq!(r.profiles.keys().collect::<Vec<_>>(), ["claude:a", "claude:work", "claude:c"]);
+        assert_eq!(r.profiles["claude:work"].config_dir, "/h/.claude-b");
+        assert_eq!(r.profiles["claude:work"].env, Some(json!({"ANTHROPIC_MODEL": "b"})));
+        assert_eq!(r.active_profiles["claude"], "claude:work");
+
+        // A change of case is a rename; another profile's name in any case is taken.
+        rename_in_registry(&mut r, "claude:work", "claude:Work").unwrap();
+        assert!(rename_in_registry(&mut r, "claude:a", "claude:WORK").is_err());
+        assert!(r.profiles.contains_key("claude:a"));
     }
 }

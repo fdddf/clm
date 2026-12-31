@@ -138,6 +138,23 @@ fn cached_snapshot(cache: &QuotaCache, id: &str) -> Option<QuotaSnapshot> {
     serde_json::from_value(cache.profiles.get(id)?.clone()).ok()
 }
 
+/// Moves the cached reading of a renamed profile, so whichever profile takes the old name next
+/// is not shown it.
+pub fn rename_profile(old: &str, new: &str) {
+    let mut cache = read_cache();
+    let moved = cache.profiles.remove(old);
+    let stale = cache.profiles.remove(new);
+    if moved.is_none() && stale.is_none() {
+        return;
+    }
+    if let Some(snapshot) = moved {
+        cache.profiles.insert(new.to_string(), snapshot);
+    }
+    if let Ok(v) = serde_json::to_value(&cache) {
+        let _ = write_json(&cache_path(), &v, None);
+    }
+}
+
 /// A failure that keeps what was last known, stamped with when it was true.
 fn degraded(state: &str, cached: Option<&QuotaSnapshot>, now: i64) -> QuotaSnapshot {
     match cached {

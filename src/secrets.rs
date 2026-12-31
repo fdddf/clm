@@ -145,7 +145,7 @@ pub fn delete_secret(profile_id: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn read_stored_secret(profile_id: &str) -> Result<Option<String>> {
+pub fn read_stored_secret(profile_id: &str) -> Result<Option<String>> {
     if uses_keychain() {
         for service in [keychain_item_for(profile_id), legacy_keychain_item_for(profile_id)] {
             let (code, out) = run_capture("security", &["find-generic-password", "-s", &service, "-w"], None);

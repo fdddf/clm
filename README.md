@@ -167,6 +167,7 @@ Going the other way, the desktop app has **Import Claude Code CLI Sessions…**,
 | `clm doctor [--json]` | Check every profile |
 | `clm repair <profile> [--force]` | Fix shared links |
 | `clm login <profile>` | Sign in again |
+| `clm rename <profile> <new-name>` | Rename a profile, keeping its settings, usage history and stored key (its config directory keeps its path) |
 | `clm remove <profile>` | Remove a profile (its config directory and history stay) |
 | `clm uninstall` | Uninstall clm |
 

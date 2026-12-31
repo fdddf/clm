@@ -36,7 +36,7 @@ fn known_flags(command: &str) -> Option<(Vec<&'static str>, Vec<&'static str>)> 
         "init" => vec!["--auto", "--merge-sessions", "--force"],
         "discover" => vec!["--auto", "--merge-sessions", "--separate-sessions"],
         "add" => [&["--merge-sessions", "--api"][..], ADD_VALUE_FLAGS].concat(),
-        "use" | "login" | "remove" | "shell-init" | "uninstall" | "version" => vec![],
+        "use" | "login" | "rename" | "remove" | "shell-init" | "uninstall" | "version" => vec![],
         "list" => vec!["--json", "--no-quota", "--no-renew", "--refresh"],
         "usage" => vec!["--json"],
         "current" | "doctor" | "_launch" | "_shell-env" => vec!["--json"],
@@ -368,6 +368,7 @@ fn usage_text() -> String {
                 ("doctor", "Check profile health"),
                 ("repair <profile>", "Repair shared links"),
                 ("login <profile>", "Re-authenticate a profile"),
+                ("rename <profile> <name>", "Rename a profile"),
                 ("remove <profile>", "Remove a profile"),
                 ("uninstall", "Uninstall clm completely"),
                 ("shell-init", "Print shell integration"),
@@ -557,6 +558,17 @@ fn subcommand_help(command: &str) -> Option<String> {
             ],
         ),
         "login" => sub_help("clm login", "Re-authenticate a profile", &["clm login <profile>"], &[], &[]),
+        "rename" => sub_help(
+            "clm rename",
+            "Rename a profile",
+            &["clm rename <profile> <new-name>"],
+            &[],
+            &[
+                "Settings, usage history, backups and a stored API key move to the new name, and",
+                "an active profile stays active. The config directory (such as ~/.claude-<name>)",
+                "keeps its path, because the sign-in is tied to it.",
+            ],
+        ),
         "remove" => sub_help(
             "clm remove",
             "Remove a profile",
@@ -650,6 +662,7 @@ pub fn run_command(command: &str, args: &[String]) -> Result<String> {
             service::remove_profile(&r.id)?;
             Ok(success(&format!("Removed {}", bold(&r.id))))
         }
+        "rename" => cmd_rename(args),
         "add" => cmd_add(args),
         "init" => cmd_init(args),
         "discover" => cmd_discover(args),
@@ -872,6 +885,21 @@ fn cmd_login(args: &[String]) -> Result<String> {
     };
     lines.extend(caveat);
     Ok(lines.join("\n"))
+}
+
+fn cmd_rename(args: &[String]) -> Result<String> {
+    let [input, new] = args else { bail!("Usage: clm rename <profile> <new-name>") };
+    let r = parse_profile_ref(input, &require_registry()?)?;
+    // `claude:new` is accepted too, as long as it names the same tool.
+    let new_name = match new.split_once(':') {
+        Some((tool, name)) if Tool::parse(tool) == Some(r.tool) => name,
+        Some((tool, _)) if Tool::parse(tool).is_some() => {
+            bail!("'{}' is a {} profile, and a rename cannot move it to another tool.", r.id, r.tool)
+        }
+        _ => new,
+    };
+    let id = service::rename_profile(&r.id, new_name)?;
+    Ok(success(&format!("Renamed {} to {}", bold(&r.id), bold(&id))))
 }
 
 fn cmd_config(args: &[String], json_out: bool) -> Result<String> {
